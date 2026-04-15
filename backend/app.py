@@ -1,578 +1,577 @@
-from flask import Flask, request, jsonify
-from flask_cors import CORS
-import sqlite3
+from datetime import datetime
+from pathlib import Path
 import random
-import math
+import sqlite3
 import uuid
+
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+from agents import run_agent_graph
+from agents.decision_agent import run_decision_agent
+from agents.inventory_agent import run_inventory_agent
+from agents.route_agent import run_route_agent
 from model import demand_agent
 
-def dist(a, b):
-    return math.sqrt((a[0] - b[0])**2 + (a[1] - b[1])**2)
+
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "database.db"
 
 app = Flask(__name__)
 CORS(app)
-warehouses = {
-    "tambaram": (12.9249, 80.1000),
-    "guduvancheri": (12.8420, 80.0600),
-    "chengalpattu": (12.6925, 79.9770)
-}
-# ---------------- DATABASE ----------------
+
+
+DEFAULT_INVENTORY = [
+    ("milk", 150),
+    ("chocolate", 50),
+    ("rice", 200),
+    ("wheat", 180),
+    ("sugar", 120),
+    ("salt", 90),
+    ("oil", 140),
+    ("biscuits", 110),
+    ("tea", 130),
+    ("coffee", 100),
+    ("soap", 80),
+    ("shampoo", 70),
+]
+
+DEFAULT_USERS = [
+    ("tambaram", "123", "warehouse", 21),
+    ("guduvancheri", "123", "warehouse", 21),
+    ("chengalpattu", "123", "warehouse", 21),
+    ("delivery", "123", "delivery", 24),
+]
+
+
 def connect():
-    return sqlite3.connect("database.db", check_same_thread=False, timeout=10)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def ensure_column(table_name: str, column_name: str, definition: str) -> None:
+    conn = connect()
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    if column_name not in columns:
+        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+        conn.commit()
+    conn.close()
+
 
 def init_db():
     conn = connect()
-    c = conn.cursor()
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS users(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT,
-        password TEXT,
-        role TEXT
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            role TEXT NOT NULL,
+            age INTEGER
+        )
+        """
     )
-    """)
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS inventory(
-        product TEXT PRIMARY KEY,
-        stock INTEGER
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inventory (
+            product TEXT PRIMARY KEY,
+            stock INTEGER NOT NULL
+        )
+        """
     )
-    """)
-
-    c.execute("""
-    CREATE TABLE IF NOT EXISTS orders(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        product TEXT,
-        qty INTEGER,
-        status TEXT,
-        otp INTEGER,
-        username TEXT,
-        warehouse TEXT
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_group_id TEXT,
+            product TEXT NOT NULL,
+            qty INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            otp INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            warehouse TEXT NOT NULL,
+            lat REAL,
+            lng REAL,
+            created_at TEXT
+        )
+        """
     )
-    """)
-
-    items = [
-        ("milk",150), ("chocolate",50), ("rice",200), ("wheat",180),
-        ("sugar",120), ("salt",90), ("oil",140), ("biscuits",110),
-        ("tea",130), ("coffee",100), ("soap",80), ("shampoo",70)
-    ]
-
-    for item in items:
-        c.execute("INSERT OR IGNORE INTO inventory VALUES (?,?)", item)
-
     conn.commit()
     conn.close()
+
+    ensure_column("users", "age", "INTEGER")
+    ensure_column("orders", "order_group_id", "TEXT")
+    ensure_column("orders", "lat", "REAL")
+    ensure_column("orders", "lng", "REAL")
+    ensure_column("orders", "created_at", "TEXT")
+
+    conn = connect()
+    for item in DEFAULT_INVENTORY:
+        conn.execute("INSERT OR IGNORE INTO inventory (product, stock) VALUES (?, ?)", item)
+    for user in DEFAULT_USERS:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (username, password, role, age) VALUES (?, ?, ?, ?)",
+            user,
+        )
+    conn.commit()
+    conn.close()
+
+
+def normalize_inventory_rows(rows):
+    return [
+        {
+            "product": row["product"],
+            "stock": int(row["stock"]),
+            "low_stock": int(row["stock"]) < 50,
+        }
+        for row in rows
+    ]
+
+
+def group_orders(rows):
+    groups = {}
+    for row in rows:
+        order = dict(row)
+        group_id = order["order_group_id"] or str(order["id"])
+        groups.setdefault(
+            group_id,
+            {
+                "order_group_id": group_id,
+                "username": order["username"],
+                "warehouse": order["warehouse"],
+                "status": order["status"],
+                "otp": order["otp"],
+                "lat": order["lat"],
+                "lng": order["lng"],
+                "created_at": order["created_at"],
+                "items": [],
+            },
+        )
+        groups[group_id]["items"].append(
+            {
+                "id": order["id"],
+                "product": order["product"],
+                "qty": order["qty"],
+                "status": order["status"],
+            }
+        )
+    return list(groups.values())
+
+
+def get_inventory_map():
+    conn = connect()
+    rows = conn.execute("SELECT product, stock FROM inventory").fetchall()
+    conn.close()
+    return {row["product"]: int(row["stock"]) for row in rows}
+
+
+def calculate_route_for_products(lat, lng, products):
+    inventory_map = get_inventory_map()
+    total_stock = sum(inventory_map.get(product, 0) for product in products)
+    total_demand = sum(demand_agent(product, 10, inventory_map.get(product, 0)) for product in products)
+    route_result = run_route_agent(lat, lng)
+    decision = run_decision_agent(total_stock, total_demand, route_result["distance"])
+    return route_result, decision
+
+
+def set_order_group_status(order_group_id: str, status: str):
+    allowed_statuses = {"accepted", "rejected", "cancelled", "pending"}
+    if status not in allowed_statuses:
+        return jsonify({"error": "Unsupported status"}), 400
+
+    conn = connect()
+    existing = conn.execute(
+        "SELECT id FROM orders WHERE order_group_id = ?",
+        (order_group_id,),
+    ).fetchone()
+    if not existing:
+        conn.close()
+        return jsonify({"error": "Order not found"}), 404
+
+    conn.execute(
+        "UPDATE orders SET status = ? WHERE order_group_id = ?",
+        (status, order_group_id),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"Order marked as {status}"})
+
 
 init_db()
-import sqlite3
 
-# ---------------- INVENTORY AGENT ----------------
-def inventory_agent(product, change_qty):
 
-    conn = sqlite3.connect("database.db")
-    cur = conn.cursor()
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "service": "smart-warehouse"})
 
-    item = cur.execute(
-        "SELECT stock FROM inventory WHERE product=?",
-        (product,)
-    ).fetchone()
 
-    if item:
-        current_stock = item[0]
-        new_stock = current_stock + change_qty
-
-        if new_stock < 0:
-            new_stock = 0
-
-        cur.execute(
-            "UPDATE inventory SET stock=? WHERE product=?",
-            (new_stock, product)
-        )
-
-    else:
-        if change_qty < 0:
-            change_qty = 0
-
-        cur.execute(
-            "INSERT INTO inventory (product, stock) VALUES (?, ?)",
-            (product, change_qty)
-        )
-
-    conn.commit()
-    conn.close()
-    print("\n--- DECISION AGENT (INVENTORY EVALUATION) ---")
-
-# assume demand = 100 (or call demand_agent if needed)
-    demand = 100
-    distance = 5
-
-    reward = decision_agent("inventory_agent", new_stock, demand, distance)
-
-    print("Product:", product)
-    print("New Stock:", new_stock)
-    print("Reward:", reward)
-    print("----------------------")
-
-    return {"msg": "Inventory updated"}
-
-def check_inventory():
-
-    conn = sqlite3.connect("database.db")
-    cur = conn.cursor()
-
-    items = cur.execute(
-        "SELECT product, stock FROM inventory"
-    ).fetchall()
-
-    low_stock = []
-
-    for product, stock in items:
-        if stock < 50:
-            low_stock.append(product)
-
-    conn.close()
-
-    return low_stock
-@app.route("/clear_orders", methods=["POST"])
-def clear_orders():
-    data = request.json
-    status = data.get("status")
-
-    conn = connect()
-    cur = conn.cursor()
-
-    cur.execute("DELETE FROM orders WHERE status=?", (status,))
-    conn.commit()
-    conn.close()
-
-    return jsonify({"message": f"{status} orders cleared"})
-@app.route("/update_order", methods=["POST"])
-def update_order():
-    data = request.json
-    order_id = data.get("id")
-    status = data.get("status")
-
-    conn = connect()
-    cur = conn.cursor()
-
-    cur.execute(
-        "UPDATE orders SET status=? WHERE id=?",
-        (status, order_id)
-    )
-
-    conn.commit()
-    conn.close()
-
-    return jsonify({"message": "Order updated"})
-
-# ---------------- ROUTE OPTIMIZATION AGENT ----------------
-@app.route("/route", methods=["POST"])
-def route():
-
-    data = request.json
-
-    lat = data.get("lat")
-    lng = data.get("lng")
-    products = data.get("products")
-
-    if not products:
-        return jsonify({"error": "No products received"}), 400
-
-    conn = sqlite3.connect("database.db")
-    cur = conn.cursor()
-
-    warehouses = [
-        {"name": "tambaram", "lat": 12.9249, "lng": 80.1000},
-        {"name": "guduvancheri", "lat": 12.8420, "lng": 80.0600},
-        {"name": "chengalpattu", "lat": 12.6925, "lng": 79.9770}
-    ]
-
-    best = min(
-        warehouses,
-        key=lambda w: (w["lat"] - lat)**2 + (w["lng"] - lng)**2
-    )
-
-    total_stock = 0
-    total_demand = 0
-
-    for product in products:
-        stock_row = cur.execute(
-            "SELECT stock FROM inventory WHERE product=?",
-            (product,)
-        ).fetchone()
-
-        stock = stock_row[0] if stock_row else 0
-        total_stock += stock
-
-        demand = demand_agent(product, 10, stock)
-        total_demand += demand
-
-    distance = ((best["lat"] - lat)**2 + (best["lng"] - lng)**2) ** 0.5
-
-    reward = decision_agent(best, total_stock, total_demand, distance)
-
-    debug = data.get("debug", False)
-
-    if debug:
-      print("\n--- DECISION AGENT (route) ---")
-      print("Nearest Warehouse:", best["name"])
-      print("Products:", products)
-      print("Total Stock:", total_stock)
-      print("Total Demand:", total_demand)
-      print("Reward:", reward)
-      print("----------------------")
-    conn.close()
-
-    return jsonify({
-        "warehouses": warehouses,
-        "best_route": [
-            [lat, lng],
-            [best["lat"], best["lng"]]
-        ]
-    })
 @app.route("/signup", methods=["POST"])
 def signup():
-    try:
-        data = request.json
-        print("SIGNUP DATA:", data)
+    data = request.get_json(force=True)
+    username = str(data.get("username", "")).strip().lower()
+    password = str(data.get("password", "")).strip()
+    role = str(data.get("role", "")).strip().lower()
+    age = data.get("age")
 
-        username = data.get("username")
-        password = data.get("password")
-        role = data.get("role")
-        age = data.get("age")
+    if role not in {"user", "delivery"}:
+        return jsonify({"error": "Only customer and delivery signup is allowed"}), 400
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 400
+    if role == "delivery" and (age is None or int(age) < 18):
+        return jsonify({"error": "Delivery users must be at least 18"}), 400
 
-        if not username or not password or not role:
-            return jsonify({"error": "Missing fields"}), 400
-        print("Received products:", products)
-
-        conn = connect()
-        cur = conn.cursor()
-
-        # check if user already exists
-        existing = cur.execute(
-            "SELECT * FROM users WHERE username=?",
-            (username,)
-        ).fetchone()
-
-        if existing:
-            return jsonify({"error": "User already exists"}), 400
-
-        cur.execute("""
-            INSERT INTO users (username, password, role, age)
-            VALUES (?, ?, ?, ?)
-        """, (username, password, role, age))
-
-        conn.commit()
+    conn = connect()
+    existing = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+    if existing:
         conn.close()
+        return jsonify({"error": "User already exists"}), 400
 
-        return jsonify({"msg": "Signup successful"})
+    conn.execute(
+        "INSERT INTO users (username, password, role, age) VALUES (?, ?, ?, ?)",
+        (username, password, role, int(age) if age is not None else None),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"message": "Signup successful"})
 
-    except Exception as e:
-        print("SIGNUP ERROR:", e)
-        return jsonify({"error": str(e)}), 500
 
 @app.route("/login", methods=["POST"])
 def login():
-    data = request.json
+    data = request.get_json(force=True)
+    username = str(data.get("username", "")).strip().lower()
+    password = str(data.get("password", "")).strip()
+    expected_role = data.get("role")
 
     conn = connect()
     user = conn.execute(
-        "SELECT * FROM users WHERE username=? AND password=?",
-        (data["username"], data["password"])
+        "SELECT username, role FROM users WHERE username = ? AND password = ?",
+        (username, password),
     ).fetchone()
     conn.close()
 
-    return jsonify({"success": bool(user)})
+    if not user:
+        return jsonify({"success": False, "error": "Invalid credentials"}), 401
+    if expected_role and user["role"] != expected_role:
+        return jsonify({"success": False, "error": "Role mismatch"}), 403
 
-# ---------------- PRODUCTS ----------------
-@app.route("/products")
-def products():
-    conn = connect()
-    data = conn.execute("SELECT * FROM inventory").fetchall()
-    conn.close()
-    return jsonify(data)
+    return jsonify(
+        {
+            "success": True,
+            "user": {
+                "username": user["username"],
+                "role": user["role"],
+            },
+        }
+    )
 
-# ---------------- INVENTORY ----------------
-@app.route("/inventory")
+
+@app.route("/products", methods=["GET"])
+@app.route("/inventory", methods=["GET"])
 def inventory():
     conn = connect()
-    data = conn.execute("SELECT * FROM inventory").fetchall()
+    rows = conn.execute("SELECT product, stock FROM inventory ORDER BY product").fetchall()
     conn.close()
-    return jsonify(data)
+    return jsonify(normalize_inventory_rows(rows))
 
-# ---------------- SEARCH ----------------
-@app.route("/search")
+
+@app.route("/search", methods=["GET"])
 def search():
-    name = request.args.get("name")
+    product_name = str(request.args.get("name", "")).strip().lower()
+    conn = connect()
+    row = conn.execute("SELECT product, stock FROM inventory WHERE product = ?", (product_name,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"error": "Product not found"}), 404
+    return jsonify({"product": row["product"], "stock": int(row["stock"])})
+
+
+@app.route("/inventory/update", methods=["POST"])
+def update_inventory():
+    data = request.get_json(force=True)
+    product = str(data.get("product", "")).strip().lower()
+    change_qty = int(data.get("qty", 0))
+    if not product:
+        return jsonify({"error": "Product is required"}), 400
 
     conn = connect()
-    result = conn.execute(
-        "SELECT * FROM inventory WHERE product=?",
-        (name,)
-    ).fetchone()
+    current_row = conn.execute("SELECT stock FROM inventory WHERE product = ?", (product,)).fetchone()
     conn.close()
-
-    if result:
-        return jsonify({"name": result[0], "stock": result[1]})
-    return jsonify({"msg": "Not found"}), 404
-
-# ---------------- decision  AGENT ----------------
-def decision_agent(warehouse, stock, demand, distance):
-
-    reward = 0
-
-    # ---------------- STOCK FACTOR ----------------
-    if stock >= demand:
-        reward += 50
-    else:
-        reward -= 100   # cannot fulfill order
-
-    # ---------------- DISTANCE FACTOR ----------------
-    if distance < 5:
-        reward += 30
-    elif distance < 15:
-        reward += 10
-    else:
-        reward -= 20
-
-    # ---------------- DEMAND FACTOR ----------------
-    if demand > 100:
-        reward += 20   # high priority item
-
-    # ---------------- FINAL DECISION ----------------
-    return reward
-
-# ---------------- PLACE ORDER ----------------
-import uuid
-
-import random
-import uuid
-
-@app.route("/order", methods=["POST"])
-def order():
-
-    data = request.json
-
-    username = data.get("username")
-    products = data.get("products")
-    quantities = data.get("quantities")
-
-    # ✅ SAFETY CHECKS
-    if not username:
-        return jsonify({"msg": "Username missing"}), 400
-
-    if not products or not quantities:
-        return jsonify({"msg": "Invalid order data"}), 400
-
-    if len(products) != len(quantities):
-        return jsonify({"msg": "Products & quantities mismatch"}), 400
-
-    conn = sqlite3.connect("database.db")
-    cur = conn.cursor()
-
-    import random, uuid
-
-    otp = random.randint(1000, 9999)
-    order_id = str(uuid.uuid4())[:6]
-
-    print("GENERATED OTP:", otp, "ORDER ID:", order_id)
-    print("Products:", products)
-    print("Quantities:", quantities)
-
-    for i in range(len(products)):
-        cur.execute("""
-            INSERT INTO orders (product, qty, status, otp, username, warehouse, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            products[i],
-            quantities[i],
-            "pending",
-            otp,
-            username,
-            "guduvancheri",
-            order_id
-        ))
-
-    conn.commit()
-    conn.close()
-
-    return jsonify({
-        "msg": "Order placed successfully ✅",
-        "otp": otp
-    })
-# ---------------- GET ORDERS ----------------
-@app.route("/orders")
-def orders():
-    username = request.args.get("username")
-    warehouse = request.args.get("warehouse")
-
-    conn = connect()
-
-    if username:
-        data = conn.execute(
-            "SELECT * FROM orders WHERE username=?",
-            (username,)
-        ).fetchall()
-
-    elif warehouse:
-        data = conn.execute(
-            "SELECT * FROM orders WHERE warehouse=?",
-            (warehouse,)
-        ).fetchall()
-    else:
-        data = conn.execute("SELECT * FROM orders").fetchall()
-
-    conn.close()
-    return jsonify(data)
-
-# ---------------- ACCEPT ----------------
-@app.route("/accept", methods=["POST"])
-def accept():
-    data = request.json
-
-    conn = connect()
-    conn.execute(
-        "UPDATE orders SET status='accepted' WHERE id=?",
-        (data["id"],)
-    )
-    conn.execute(
-        "UPDATE inventory SET stock=stock-? WHERE product=?",
-        (data["qty"], data["product"])
-    )
-    conn.commit()
-    conn.close()
-
-    return jsonify({"msg": "Accepted"})
-
-# ---------------- CANCEL ----------------
-@app.route("/cancel", methods=["POST"])
-def cancel():
-    data = request.json
-
-    conn = connect()
-    conn.execute(
-        "UPDATE orders SET status='cancelled' WHERE id=?",
-        (data["id"],)
-    )
-    conn.commit()
-    conn.close()
-
-    return jsonify({"msg": "Cancelled"})
-
-# ---------------- VERIFY OTP ----------------
-@app.route("/verify", methods=["POST"])
-def verify():
-
-    data = request.json
-    order_id = data["order_id"]
-    entered_otp = int(data["otp"])
-
-    print("RECEIVED ORDER_ID:", order_id)
-    print("ENTERED OTP:", entered_otp)
-
-    conn = sqlite3.connect("database.db")
-    cur = conn.cursor()
-
-    # ✅ get ALL items of that order
-    orders = cur.execute(
-        "SELECT product, qty, otp FROM orders WHERE order_id=?",
-        (order_id,)
-    ).fetchall()
-
-    # ❌ if no order found
-    if not orders:
-        conn.close()
-        return jsonify({"msg": "Order not found ❌"})
-
-    # ✅ get OTP (same for all rows)
-    db_otp = orders[0][2]
-
-    print("DB OTP:", db_otp)
-
-    # ✅ OTP check
-    if entered_otp == db_otp:
-
-        # 🔥 update ALL items status
-        cur.execute(
-            "UPDATE orders SET status='delivered' WHERE order_id=?",
-            (order_id,)
-        )
-
-        # 🔥 reduce stock for EACH product
-        for product, qty, _ in orders:
-            cur.execute(
-                "UPDATE inventory SET stock = stock - ? WHERE product=?",
-                (qty, product)
-            )
-
-        conn.commit()
-        conn.close()
-
-        return jsonify({"msg": "Delivered successfully ✅"})
-
-    else:
-        conn.close()
-        return jsonify({"msg": "Wrong OTP ❌"})
-    
+    current_stock = int(current_row["stock"]) if current_row else 0
+    result = run_inventory_agent(product, current_stock, change_qty, persist=True)
+    return jsonify({"message": "Inventory updated", **result})
 
 
 @app.route("/add_item", methods=["POST"])
 def add_item():
+    return update_inventory()
 
-    data = request.json
-    product = data["name"]
-    qty = int(data["qty"])
 
-    result = inventory_agent(product, qty)
-
-    return jsonify(result)
-# ---------------- DEMAND PREDICTION AGENT ----------------
-@app.route("/predict")
+@app.route("/predict", methods=["GET"])
 def predict():
+    current_day = int(request.args.get("day", 10))
+    conn = connect()
+    rows = conn.execute("SELECT product, stock FROM inventory ORDER BY product").fetchall()
+    conn.close()
+
+    predictions = []
+    for row in rows:
+        product = row["product"]
+        stock = int(row["stock"])
+        predicted = demand_agent(product, current_day, stock)
+        predictions.append(
+            {
+                "product": product,
+                "stock": stock,
+                "predicted_demand": predicted,
+                "recommended_add": max(predicted - stock, 0),
+            }
+        )
+
+    return jsonify(predictions)
+
+
+@app.route("/route", methods=["POST"])
+def route():
+    data = request.get_json(force=True)
+    lat = data.get("lat")
+    lng = data.get("lng")
+    products = data.get("products", [])
+
+    if lat is None or lng is None:
+        return jsonify({"error": "lat and lng are required"}), 400
+    if not products:
+        return jsonify({"error": "No products received"}), 400
+
+    route_result, decision = calculate_route_for_products(float(lat), float(lng), products)
+    return jsonify(
+        {
+            "warehouses": route_result["warehouses"],
+            "best_route": route_result["best_route"],
+            "selected_warehouse": route_result["selected_warehouse"],
+            "distance": route_result["distance"],
+            "decision": decision,
+        }
+    )
+
+
+@app.route("/order", methods=["POST"])
+def order():
+    data = request.get_json(force=True)
+    username = str(data.get("username", "")).strip().lower()
+    products = data.get("products", [])
+    quantities = data.get("quantities", [])
+    lat = data.get("lat")
+    lng = data.get("lng")
+
+    if not username:
+        return jsonify({"error": "Username is required"}), 400
+    if lat is None or lng is None:
+        return jsonify({"error": "Customer location is required"}), 400
+    if not products or not quantities or len(products) != len(quantities):
+        return jsonify({"error": "Products and quantities are invalid"}), 400
 
     conn = connect()
-    cur = conn.cursor()
+    user = conn.execute("SELECT username FROM users WHERE username = ?", (username,)).fetchone()
+    if not user:
+        conn.close()
+        return jsonify({"error": "Unknown user"}), 404
 
-    data = cur.execute("SELECT product, stock FROM inventory").fetchall()
+    normalized_products = [str(product).strip().lower() for product in products]
+    inventory_map = get_inventory_map()
 
-    today = 10  # or use datetime
+    shortages = []
+    for product, qty in zip(normalized_products, quantities):
+        available = inventory_map.get(product, 0)
+        if int(qty) <= 0:
+            shortages.append({"product": product, "reason": "Quantity must be at least 1"})
+        elif available < int(qty):
+            shortages.append({"product": product, "reason": f"Only {available} in stock"})
 
-    result = []
+    if shortages:
+        conn.close()
+        return jsonify({"error": "Some items cannot be fulfilled", "details": shortages}), 400
 
-    for product, stock in data:
+    route_result, decision = calculate_route_for_products(float(lat), float(lng), normalized_products)
+    order_group_id = str(uuid.uuid4())[:8]
+    otp = random.randint(1000, 9999)
+    timestamp = datetime.utcnow().isoformat(timespec="seconds")
 
-        predicted = demand_agent(product, today, stock)
+    for product, qty in zip(normalized_products, quantities):
+        conn.execute(
+            """
+            INSERT INTO orders (order_group_id, product, qty, status, otp, username, warehouse, lat, lng, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order_group_id,
+                product,
+                int(qty),
+                "pending",
+                otp,
+                username,
+                route_result["selected_warehouse"],
+                float(lat),
+                float(lng),
+                timestamp,
+            ),
+        )
 
-        if predicted > stock:
-            add = predicted - stock
-        else:
-            add = 0
-
-        result.append({
-            "product": product,
-            "add": add
-        })
-
+    conn.commit()
     conn.close()
-    print("\n--- DECISION AGENT (DEMAND EVALUATION) ---")
 
-    for product, stock in data:
+    return jsonify(
+        {
+            "message": "Order placed successfully",
+            "order_group_id": order_group_id,
+            "otp": otp,
+            "warehouse": route_result["selected_warehouse"],
+            "route": route_result,
+            "decision": decision,
+        }
+    )
 
-        predicted = demand_agent(product, today, stock)
 
-        # fake distance (not used here but needed)
-        distance = 5  
+@app.route("/orders", methods=["GET"])
+def orders():
+    username = request.args.get("username")
+    warehouse = request.args.get("warehouse")
+    status = request.args.get("status")
 
-        reward = decision_agent("demand_agent", stock, predicted, distance)
+    query = "SELECT * FROM orders WHERE 1=1"
+    params = []
 
-        print("Product:", product)
-        print("Stock:", stock)
-        print("Predicted Demand:", predicted)
-        print("Reward:", reward)
-        print("----------------------")
+    if username:
+        query += " AND username = ?"
+        params.append(username.strip().lower())
+    if warehouse:
+        query += " AND warehouse = ?"
+        params.append(warehouse.strip().lower())
+    if status:
+        query += " AND status = ?"
+        params.append(status.strip().lower())
+
+    query += " ORDER BY created_at DESC, id DESC"
+
+    conn = connect()
+    rows = conn.execute(query, params).fetchall()
+    conn.close()
+    return jsonify(group_orders(rows))
+
+
+@app.route("/orders/<order_group_id>/status", methods=["POST"])
+def update_order_status(order_group_id):
+    data = request.get_json(force=True)
+    status = str(data.get("status", "")).strip().lower()
+    return set_order_group_status(order_group_id, status)
+
+
+@app.route("/update_order", methods=["POST"])
+def legacy_update_order():
+    data = request.get_json(force=True)
+    order_id = data.get("id")
+    status = str(data.get("status", "")).strip().lower()
+    if order_id is None:
+        return jsonify({"error": "id is required"}), 400
+
+    conn = connect()
+    row = conn.execute("SELECT order_group_id FROM orders WHERE id = ?", (order_id,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"error": "Order not found"}), 404
+    return set_order_group_status(row["order_group_id"] or str(order_id), status)
+
+
+@app.route("/clear_orders", methods=["POST"])
+def clear_orders():
+    data = request.get_json(force=True)
+    status = str(data.get("status", "")).strip().lower()
+    if not status:
+        return jsonify({"error": "status is required"}), 400
+
+    conn = connect()
+    conn.execute("DELETE FROM orders WHERE status = ?", (status,))
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{status.title()} orders cleared"})
+
+
+@app.route("/accept", methods=["POST"])
+def accept():
+    data = request.get_json(force=True)
+    order_group_id = data.get("order_group_id")
+    if not order_group_id:
+        return jsonify({"error": "order_group_id is required"}), 400
+    return set_order_group_status(order_group_id, "accepted")
+
+
+@app.route("/cancel", methods=["POST"])
+def cancel():
+    data = request.get_json(force=True)
+    order_group_id = data.get("order_group_id")
+    if not order_group_id:
+        return jsonify({"error": "order_group_id is required"}), 400
+    return set_order_group_status(order_group_id, "cancelled")
+
+
+@app.route("/verify", methods=["POST"])
+def verify():
+    data = request.get_json(force=True)
+    order_group_id = str(data.get("order_id", "")).strip()
+    entered_otp = int(data.get("otp", 0))
+
+    conn = connect()
+    rows = conn.execute(
+        "SELECT id, product, qty, otp, status FROM orders WHERE order_group_id = ?",
+        (order_group_id,),
+    ).fetchall()
+    if not rows:
+        conn.close()
+        return jsonify({"message": "Order not found"}), 404
+
+    db_otp = int(rows[0]["otp"])
+    if entered_otp != db_otp:
+        conn.close()
+        return jsonify({"message": "Wrong OTP"}), 400
+
+    if all(row["status"] == "delivered" for row in rows):
+        conn.close()
+        return jsonify({"message": "Order already delivered"}), 400
+
+    inventory_map = get_inventory_map()
+    for row in rows:
+        product = row["product"]
+        new_stock = max(0, inventory_map.get(product, 0) - int(row["qty"]))
+        run_inventory_agent(product, inventory_map.get(product, 0), new_stock - inventory_map.get(product, 0), persist=True)
+        inventory_map[product] = new_stock
+
+    conn.execute(
+        "UPDATE orders SET status = 'delivered' WHERE order_group_id = ?",
+        (order_group_id,),
+    )
+    conn.commit()
+    conn.close()
+
+    return jsonify({"message": "Delivered successfully"})
+
+
+@app.route("/agents/run", methods=["POST"])
+def agents_run():
+    data = request.get_json(force=True)
+    required = ["product", "day", "stock", "lat", "lng"]
+    missing = [key for key in required if key not in data]
+    if missing:
+        return jsonify({"error": f"Missing fields: {', '.join(missing)}"}), 400
+
+    result = run_agent_graph(
+        product=str(data["product"]).strip().lower(),
+        day=int(data["day"]),
+        stock=int(data["stock"]),
+        lat=float(data["lat"]),
+        lng=float(data["lng"]),
+    )
     return jsonify(result)
 
-# ---------------- RUN ----------------
+
 if __name__ == "__main__":
     app.run(debug=True)
